@@ -1,0 +1,13 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (no AVX-512 assumed, scalar fallback path is exercised on runners without it)
+        run: make ARCH=-march=x86-64-v2
+      - name: Test up to n = 1e7
+        run: |
+          FAST=1 ./test.sh
+          FAST=1 ./test.sh --scalar
