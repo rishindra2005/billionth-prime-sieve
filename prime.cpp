@@ -1,168 +1,228 @@
 /*
- * prime_v4.cpp — optimized byte-sieve for Zen 4/5 AVX-512
+ * prime.cpp - find the n-th prime with a segmented odd-only byte sieve.
+ *
+ *   ./prime [n] [-t threads] [--scalar]
+ *
+ * Each thread sieves its own contiguous run of 256 KB segments (one byte per
+ * odd number, so a segment stays in L2). Segments are counted with AVX-512
+ * when the CPU has it (runtime check), otherwise with a scalar loop. Per-segment
+ * prime counts locate the segment holding the n-th prime, which is then
+ * re-sieved to pick out the exact value.
  */
-
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <cmath>
 #include <vector>
-#include <immintrin.h>
+#include <string>
 #include <omp.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#define HAVE_X86 1
+#endif
 
-static const uint64_t TARGET = 1000000000ULL;
-static const size_t   SW     = (1u<<18);              /* 256 KB segment */
-static const uint64_t SODD   = SW;                    /* odd slots per seg = 262144 */
+typedef uint64_t u64;
+typedef uint32_t u32;
 
-/* Extremely fast AVX-512 zero-byte counting */
-static long long count_zeros(const uint8_t *d, uint32_t nodd)
+static const u32 SEG = 1u << 18;   /* odd numbers per segment (= bytes), covers 512K integers */
+static const u64 FIRST = 3;        /* sieve starts at 3, 2 is handled separately */
+
+/* ---- counting zero bytes (= primes) in a sieved segment ---- */
+
+static u64 count_zeros_scalar(const uint8_t *d, u32 n)
 {
-    long long c = 0;
-    uint32_t i = 0;
-    __m512i z = _mm512_setzero_si512();
-    for(; i + 64 <= nodd; i += 64) {
-        // Load 64 bytes, compare to 0, get 64-bit bitmask
-        __m512i v = _mm512_loadu_si512((const void*)(d + i));
-        uint64_t mask = _mm512_cmpeq_epi8_mask(v, z);
-        c += __builtin_popcountll(mask);
-    }
-    // Handle remainder
-    for(; i < nodd; i++) {
-        if(!d[i]) c++;
-    }
+    u64 c = 0;
+    for (u32 i = 0; i < n; i++) c += (d[i] == 0);
     return c;
 }
 
-static std::vector<uint32_t> make_small(uint64_t lim)
+#ifdef HAVE_X86
+__attribute__((target("avx512f,avx512bw")))
+static u64 count_zeros_avx512(const uint8_t *d, u32 n)
 {
-    std::vector<uint8_t> c(lim+1,0);
-    for(uint64_t i=3;i*i<=lim;i+=2)
-        if(!c[i]) for(uint64_t j=i*i;j<=lim;j+=2*i) c[j]=1;
-    std::vector<uint32_t> v;
-    for(uint64_t i=3;i<=lim;i+=2) if(!c[i]) v.push_back((uint32_t)i);
+    u64 c = 0;
+    u32 i = 0;
+    const __m512i z = _mm512_setzero_si512();
+    for (; i + 64 <= n; i += 64) {
+        __m512i v = _mm512_loadu_si512((const void *)(d + i));
+        c += __builtin_popcountll(_mm512_cmpeq_epi8_mask(v, z));
+    }
+    for (; i < n; i++) c += (d[i] == 0);
+    return c;
+}
+#endif
+
+typedef u64 (*count_fn)(const uint8_t *, u32);
+
+/* ---- helpers ---- */
+
+/* Odd primes <= lim (plain sieve, lim is ~150k for n = 1e9). */
+static std::vector<u32> small_primes(u64 lim)
+{
+    std::vector<uint8_t> c(lim + 1, 0);
+    for (u64 i = 3; i * i <= lim; i += 2)
+        if (!c[i]) for (u64 j = i * i; j <= lim; j += 2 * i) c[j] = 1;
+    std::vector<u32> v;
+    for (u64 i = 3; i <= lim; i += 2) if (!c[i]) v.push_back((u32)i);
     return v;
 }
 
-/* First odd multiple of p that is >= lo AND >= p*p */
-static inline uint64_t first_odd_mult(uint64_t p, uint64_t lo)
+/* First odd multiple of p that is >= lo and >= p*p. */
+static inline u64 first_odd_mult(u64 p, u64 lo)
 {
-    uint64_t p2 = p*p;
-    uint64_t base = (lo > p2) ? lo : p2;
-    uint64_t r = base % p;
-    uint64_t st = (r==0) ? base : base+(p-r);
-    if(st%2==0) st+=p;
+    u64 base = lo > p * p ? lo : p * p;
+    u64 r = base % p;
+    u64 st = r ? base + (p - r) : base;
+    if (!(st & 1)) st += p;
     return st;
 }
 
-int main(void)
+/* Upper bound for the n-th prime (Dusart 1999 / 2010), n >= 2. */
+static u64 prime_upper_bound(u64 n)
 {
-    double dN=TARGET, lgN=log(dN);
-    /* Tighter PNT bound saves ~15% overhead. 1e9th prime is ~22.8B, this limit yields ~23.25B */
-    uint64_t LIMIT=(uint64_t)(dN*(lgN+log(lgN)-0.5)); 
-    uint64_t sqrtL=(uint64_t)sqrt((double)LIMIT)+2;
-    auto sp=make_small(sqrtL);
-    size_t NP=sp.size();
+    if (n < 6) return 15;
+    double x = (double)n, l = log(x), ll = log(l);
+    double b = (n >= 688383) ? x * (l + ll - 1.0 + (ll - 2.0) / l)
+                             : x * (l + ll);
+    return (u64)b + 1;
+}
 
-    const uint64_t F=3ULL;
-    long long NS=(long long)((LIMIT-F)/(2*SODD)+1);
-    std::vector<long long> scnt(NS,0LL);
+/* Sieve one segment from scratch: all odd primes with p*p < hi. */
+static void sieve_segment(uint8_t *buf, u64 lo, u64 hi, const std::vector<u32> &sp)
+{
+    u32 nodd = (u32)((hi - lo) / 2);
+    memset(buf, 0, SEG);
+    for (u32 p : sp) {
+        u64 st = first_odd_mult(p, lo);
+        if (st >= hi) { if ((u64)p * p >= hi) break; continue; }
+        for (u32 s = (u32)((st - lo) / 2); s < nodd; s += p) buf[s] = 1;
+    }
+}
 
-#pragma omp parallel
+/* Returns the n-th prime, or 0 if `limit` was too small. */
+static u64 nth_prime(u64 n, u64 limit, int nthreads, count_fn count)
+{
+    u64 sqrtL = (u64)sqrt((double)limit) + 2;
+    std::vector<u32> sp = small_primes(sqrtL);
+    size_t NP = sp.size();
+
+    long long NS = (long long)((limit - FIRST) / (2 * (u64)SEG) + 1);
+    std::vector<u64> scnt(NS, 0);
+
+#pragma omp parallel num_threads(nthreads)
     {
-        int tid=omp_get_thread_num(), nthr=omp_get_num_threads();
-        long long s0=(long long)tid*NS/nthr;
-        long long s1=(long long)(tid+1)*NS/nthr;
+        int tid = omp_get_thread_num(), nthr = omp_get_num_threads();
+        long long s0 = tid * NS / nthr, s1 = (tid + 1) * NS / nthr;
+        uint8_t *buf = (uint8_t *)aligned_alloc(64, SEG);
+        u64 lo0 = FIRST + (u64)s0 * 2 * SEG;
 
-        // Byte array instead of bit array
-        uint8_t *buf=(uint8_t*)aligned_alloc(64, SW);
-
-        uint64_t lo0=F+(uint64_t)s0*2*SODD;
-
-        std::vector<uint32_t> nxt(NP);
-        for(size_t i=0;i<NP;i++){
-            uint64_t st=first_odd_mult(sp[i],lo0);
-            nxt[i]=(st>=lo0) ? (uint32_t)((st-lo0)/2) : 0;
+        /* nxt[i] = slot of the next multiple of sp[i] in the current segment. */
+        std::vector<u32> nxt(NP);
+        for (size_t i = 0; i < NP; i++) {
+            u64 st = first_odd_mult(sp[i], lo0);
+            nxt[i] = (u32)((st - lo0) / 2);
         }
+        size_t bnd = 0; /* primes [0,bnd) have p*p < lo and are tracked incrementally */
+        while (bnd < NP && (u64)sp[bnd] * sp[bnd] < lo0) bnd++;
 
-        size_t bnd=0;
-        while(bnd<NP && (uint64_t)sp[bnd]*(uint64_t)sp[bnd]<lo0) bnd++;
+        for (long long s = s0; s < s1; s++) {
+            u64 lo = FIRST + (u64)s * 2 * SEG;
+            u64 hi = lo + 2 * (u64)SEG; if (hi > limit + 2) hi = limit + 2;
+            u32 nodd = (u32)((hi - lo) / 2);
+            memset(buf, 0, SEG);
 
-        for(long long s=s0;s<s1;s++){
-            uint64_t lo=F+(uint64_t)s*2*SODD;
-            uint64_t hi=lo+2*SODD; if(hi>LIMIT+2) hi=LIMIT+2;
-            uint32_t nodd=(uint32_t)((hi-lo)/2);
-            
-            memset(buf,0,SW); // Wipe byte segment
-
-            while(bnd<NP && (uint64_t)sp[bnd]*(uint64_t)sp[bnd]<lo){
-                uint64_t st=first_odd_mult(sp[bnd],lo);
-                nxt[bnd]=(st>=lo)?(uint32_t)((st-lo)/2):0;
+            while (bnd < NP && (u64)sp[bnd] * sp[bnd] < lo) {
+                nxt[bnd] = (u32)((first_odd_mult(sp[bnd], lo) - lo) / 2);
                 bnd++;
             }
-
-            // Loop A: Using 32-bit ints for inner loop speeds up registers
-            for(size_t i=0;i<bnd;i++){
-                uint32_t p=sp[i];
-                uint32_t slot=nxt[i];
-                uint32_t n=nodd;
-                for(;slot<n;slot+=p)
-                    buf[slot]=1; // Direct byte write (Zero RMW latency)
-                nxt[i]=slot-n;          
+            for (size_t i = 0; i < bnd; i++) {      /* p*p below the segment: stride whole segment */
+                u32 p = sp[i], slot = nxt[i];
+                for (; slot < nodd; slot += p) buf[slot] = 1;
+                nxt[i] = slot - nodd;
             }
-
-            // Loop B
-            for(size_t i=bnd;i<NP;i++){
-                uint64_t p=sp[i];
-                uint64_t p2=p*p;
-                if(p2>=hi) break;          
-                uint32_t slot=(uint32_t)((p2-lo)/2);   
-                uint32_t pp=(uint32_t)p;
-                uint32_t n=nodd;
-                for(;slot<n;slot+=pp)
-                    buf[slot]=1;
+            for (size_t i = bnd; i < NP; i++) {     /* p*p inside the segment: start at p*p */
+                u64 p2 = (u64)sp[i] * sp[i];
+                if (p2 >= hi) break;
+                u32 p = sp[i];
+                for (u32 slot = (u32)((p2 - lo) / 2); slot < nodd; slot += p) buf[slot] = 1;
             }
-
-            scnt[s]=count_zeros(buf,nodd);
+            scnt[s] = count(buf, nodd);
         }
         free(buf);
     }
 
-    // Accumulate target
-    long long running=1, tgt=-1;
-    for(long long s=0;s<NS;s++){
-        if(running+scnt[s]>=(long long)TARGET){tgt=s;break;}
-        running+=scnt[s];
+    /* find the segment that contains the n-th prime (2 is prime #1) */
+    u64 running = 1;
+    long long tgt = -1;
+    for (long long s = 0; s < NS; s++) {
+        if (running + scnt[s] >= n) { tgt = s; break; }
+        running += scnt[s];
     }
-    if(tgt<0){fprintf(stderr,"LIMIT too small\n");return 1;}
+    if (tgt < 0) return 0;
 
-    // Target re-sieve
-    uint64_t lo=F+(uint64_t)tgt*2*SODD;
-    uint64_t hi=lo+2*SODD; if(hi>LIMIT+2) hi=LIMIT+2;
-    uint32_t nodd=(uint32_t)((hi-lo)/2);
-    uint8_t *buf=(uint8_t*)aligned_alloc(64,SW);
-    memset(buf,0,SW);
-
-    for(size_t i=0;i<NP;i++){
-        uint64_t p=sp[i];
-        uint64_t st=first_odd_mult(p,lo);
-        if(st>=hi) break;
-        uint32_t slot=(uint32_t)((st-lo)/2);
-        uint32_t pp=(uint32_t)p;
-        for(;slot<nodd;slot+=pp){
-            buf[slot]=1;
-        }
-    }
-
-    long long need=(long long)TARGET-running, found=0;
-    uint64_t answer=0;
-    for(uint32_t w=0;w<nodd&&found<need;w++){
-        if(!buf[w]){
-            found++;
-            if(found==need) answer=lo+2ULL*w;
-        }
-    }
+    u64 lo = FIRST + (u64)tgt * 2 * SEG;
+    u64 hi = lo + 2 * (u64)SEG; if (hi > limit + 2) hi = limit + 2;
+    uint8_t *buf = (uint8_t *)aligned_alloc(64, SEG);
+    sieve_segment(buf, lo, hi, sp);
+    u64 need = n - running, found = 0, ans = 0;
+    for (u32 w = 0, nodd = (u32)((hi - lo) / 2); w < nodd; w++)
+        if (!buf[w] && ++found == need) { ans = lo + 2ULL * w; break; }
     free(buf);
-    printf("The %llu-th prime is: %llu\n",(unsigned long long)TARGET,(unsigned long long)answer);
+    return ans;
+}
+
+static bool parse_count(const char *s, u64 *out)   /* accepts 1000, 1e9, 2.5e8 */
+{
+    char *e; double d = strtod(s, &e);
+    if (e == s || *e || !(d >= 1) || d > 1e12) return false;
+    *out = (u64)(d + 0.5);
+    return true;
+}
+
+int main(int argc, char **argv)
+{
+    u64 n = 1000000000ULL;
+    int threads = omp_get_num_procs();
+    bool force_scalar = false;
+
+    for (int i = 1; i < argc; i++) {
+        std::string a = argv[i];
+        if (a == "--scalar") force_scalar = true;
+        else if (a == "-t" && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (a == "-h" || a == "--help") {
+            printf("usage: %s [n] [-t threads] [--scalar]\n"
+                   "  n          which prime to find (default 1e9, max 1e12)\n"
+                   "  -t N       threads (default: all hardware threads)\n"
+                   "  --scalar   skip AVX-512 even if available\n", argv[0]);
+            return 0;
+        }
+        else if (!parse_count(argv[i], &n)) { fprintf(stderr, "bad argument: %s\n", argv[i]); return 2; }
+    }
+    if (threads < 1) { fprintf(stderr, "threads must be >= 1\n"); return 2; }
+
+    count_fn count = count_zeros_scalar;
+    const char *isa = "scalar";
+#ifdef HAVE_X86
+    __builtin_cpu_init();
+    if (!force_scalar && __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")) {
+        count = count_zeros_avx512; isa = "AVX-512";
+    }
+#endif
+
+    double t0 = omp_get_wtime();
+    u64 ans = 0, limit = 0;
+    if (n == 1) { ans = 2; limit = 2; }
+    else {
+        limit = prime_upper_bound(n);
+        while (!(ans = nth_prime(n, limit, threads, count))) limit *= 2;  /* bound is proven; safety net */
+    }
+    double dt = omp_get_wtime() - t0;
+
+    printf("n        : %llu\n", (unsigned long long)n);
+    printf("prime    : %llu\n", (unsigned long long)ans);
+    printf("time     : %.3f s\n", dt);
+    printf("threads  : %d (%s)\n", threads, isa);
+    printf("sieved   : 3..%llu\n", (unsigned long long)limit);
     return 0;
 }
